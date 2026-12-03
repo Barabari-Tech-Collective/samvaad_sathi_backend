@@ -243,10 +243,29 @@ class SmartLinkValidator:
         except Exception as e:
             return False, 0, str(e)
 
+    @staticmethod
+    def _unverified_github_result(sub_type: str, status_code: int) -> Dict[str, Any]:
+        reason = (
+            "GitHub request timed out or could not be reached; link is unverified."
+            if status_code == 0
+            else f"GitHub returned HTTP {status_code}; link could not be verified."
+        )
+        return {
+            "valid": False,
+            "unverified": True,
+            "status_code": status_code,
+            "sub_type": sub_type,
+            "reason": reason,
+        }
+
     async def validate_github_url_async(
         self, client: httpx.AsyncClient, url: str
     ) -> Dict[str, Any]:
-        """Real-world browser-aligned validation for GitHub repositories and profiles."""
+        """Validate GitHub repositories/profiles via API with browser fallback.
+
+        Falls back to a direct HTTP check on 401/403/429/timeout/5xx and marks
+        rate-limited or timed-out checks as ``unverified`` rather than ``404``.
+        """
         clean_url = self._unwrap_url(url).strip()
         if not clean_url.startswith(("http://", "https://")):
             clean_url = "https://" + clean_url
@@ -263,48 +282,16 @@ class SmartLinkValidator:
         if username.lower() in ["settings", "notifications", "marketplace", "explore"]:
             return {"valid": False, "status_code": 404, "reason": "System path"}
 
-        # Build candidate URLs to test (handling spaces or formatting quirks from PDF extraction)
-        candidates = [clean_url]
-        if " " in clean_url:
-            candidates.append(clean_url.replace(" ", "-"))
-            candidates.append(clean_url.replace(" ", "_"))
-            candidates.append(clean_url.replace(" ", "%20"))
-
-        working_url = None
-
-        # Step 1: Real-world Web Check with browser headers and follow_redirects=True
-        # This mirrors EXACTLY what the user experiences in their browser!
-        for test_url in candidates:
-            try:
-                res = await client.get(
-                    test_url,
-                    timeout=self.timeout,
-                    follow_redirects=True,
-                    headers=self.headers,
-                )
-                if res.status_code == 200:
-                    working_url = str(res.url) if res.url else test_url
-                    break
-            except Exception:
-                pass
-
-        # Step 2: If web check succeeded, it is VERIFIED LIVE!
-        if working_url:
-            return {
-                "valid": True,
-                "status_code": 200,
-                "url": working_url,
-                "sub_type": "repository" if raw_repo else "profile",
-                "reason": "Repository is publicly accessible and verified live.",
-            }
-
-        # Step 3: If web check did not return 200, try GitHub API as secondary check
+        sub_type = "repository" if raw_repo else "profile"
         api_repo_slug = raw_repo.replace(" ", "-") if raw_repo else ""
         api_url = (
             f"https://api.github.com/repos/{username}/{api_repo_slug}"
             if api_repo_slug
             else f"https://api.github.com/users/{username}"
         )
+
+        # Step 1: Primary check via GitHub API (1 request)
+        api_status: int = 0
         try:
             api_res = await client.get(
                 api_url,
@@ -312,50 +299,73 @@ class SmartLinkValidator:
                 follow_redirects=True,
                 headers=self.headers,
             )
-            if api_res.status_code == 200:
+            api_status = api_res.status_code
+            if api_status == 200:
                 data = api_res.json() if hasattr(api_res, "json") else {}
                 return {
                     "valid": True,
                     "status_code": 200,
-                    "sub_type": "repository" if raw_repo else "profile",
+                    "url": clean_url.replace(" ", "-") if " " in clean_url else clean_url,
+                    "sub_type": sub_type,
                     "stars": data.get("stargazers_count", 0) if raw_repo else None,
                     "followers": data.get("followers", 0) if not raw_repo else None,
                     "reason": "Verified via GitHub API.",
                 }
         except Exception:
-            pass
+            api_status = 0
 
-        # Step 4: Link is NOT accessible in the browser. Diagnose the EXACT reason:
-        # Check if user profile exists on GitHub
-        user_exists = False
-        try:
-            user_web_res = await client.get(
-                f"https://github.com/{username}",
-                timeout=self.timeout,
-                follow_redirects=True,
-                headers=self.headers,
-            )
-            if user_web_res.status_code == 200:
-                user_exists = True
-        except Exception:
-            pass
-
-        if not user_exists:
-            # Fallback to API user check
+        # Step 2: On 401/403/429/5xx or timeout/network error, fall back to direct web check
+        if api_status != 404:
+            fallback_url = clean_url.replace(" ", "-") if " " in clean_url else clean_url
             try:
-                user_api_res = await client.get(
-                    f"https://api.github.com/users/{username}",
+                web_res = await client.get(
+                    fallback_url,
                     timeout=self.timeout,
                     follow_redirects=True,
                     headers=self.headers,
                 )
-                if user_api_res.status_code == 200:
-                    user_exists = True
+                if web_res.status_code == 200:
+                    return {
+                        "valid": True,
+                        "status_code": 200,
+                        "url": str(web_res.url) if getattr(web_res, "url", None) else fallback_url,
+                        "sub_type": sub_type,
+                        "reason": "Repository is publicly accessible and verified live.",
+                    }
+                if web_res.status_code != 404:
+                    return self._unverified_github_result(sub_type, web_res.status_code)
             except Exception:
-                pass
+                return self._unverified_github_result(sub_type, 0)
+
+        # Step 3: API (or web fallback) returned 404. If it's a repo, check whether the user exists
+        # to distinguish a private/typo repo from a non-existent account.
+        if " " in clean_url:
+            return {
+                "valid": False,
+                "status_code": 400,
+                "sub_type": sub_type,
+                "user_exists": False,
+                "is_private_or_missing_repo": False,
+                "reason": f"The repository URL contains invalid spaces ('{clean_url}'). Ensure the link is properly formatted.",
+            }
+
+        user_exists = False
+        if raw_repo:
+            try:
+                user_web_res = await client.get(
+                    f"https://github.com/{username}",
+                    timeout=self.timeout,
+                    follow_redirects=True,
+                    headers=self.headers,
+                )
+                if user_web_res.status_code == 200:
+                    user_exists = True
+                elif user_web_res.status_code != 404:
+                    return self._unverified_github_result(sub_type, user_web_res.status_code)
+            except Exception:
+                return self._unverified_github_result(sub_type, 0)
 
         if raw_repo and user_exists:
-            # User profile exists, but repository is 404 -> Private repository!
             return {
                 "valid": False,
                 "status_code": 404,
@@ -368,20 +378,10 @@ class SmartLinkValidator:
                 ),
             }
 
-        if " " in clean_url:
-            return {
-                "valid": False,
-                "status_code": 400,
-                "sub_type": "repository" if raw_repo else "profile",
-                "user_exists": user_exists,
-                "is_private_or_missing_repo": False,
-                "reason": f"The repository URL contains invalid spaces ('{clean_url}'). Ensure the link is properly formatted.",
-            }
-
         return {
             "valid": False,
             "status_code": 404,
-            "sub_type": "repository" if raw_repo else "profile",
+            "sub_type": sub_type,
             "user_exists": False,
             "is_private_or_missing_repo": False,
             "reason": f"GitHub repository or user '{username}' returned 404 Not Found.",

@@ -239,29 +239,25 @@ def test_invalid_format_edge_case(scorer):
     assert verif["evidenceScore"] == 1.0
 
 
-def test_explicit_link_requirements_auto_enables_for_tech():
+def test_explicit_link_requirements_uses_explicit_opt_in_only():
     from src.services.ai_resume.bulk.domain_profile import explicit_link_requirements
 
-    # Tech role: Data Analyst
-    cats = explicit_link_requirements(
-        role_name="Data Analyst",
-        role_description="Analyze business metrics using SQL and Python",
-        evaluation_intent="",
-        required_skills=["SQL", "Python"],
-    )
-    assert "project_evidence" in cats
+    # Substring-matching roles like Data Entry, Financial Analyst, or Data Analyst must NOT auto-require links
+    for role_name, desc, skills in [
+        ("Data Entry", "Enter customer records accurately", ["Excel"]),
+        ("Financial Analyst", "Prepare quarterly financial forecasts", ["Financial Modeling"]),
+        ("Data Analyst", "Analyze business metrics using SQL and Python", ["SQL", "Python"]),
+        ("HR Specialist", "Manage recruitment and employee relations", ["Communication"]),
+    ]:
+        cats = explicit_link_requirements(
+            role_name=role_name,
+            role_description=desc,
+            evaluation_intent="",
+            required_skills=skills,
+        )
+        assert "project_evidence" not in cats
 
-    # Non-tech role: HR Generalist without link keywords
-    non_tech_cats = explicit_link_requirements(
-        role_name="HR Specialist",
-        role_description="Manage recruitment and employee relations",
-        evaluation_intent="",
-        required_skills=["Communication", "Payroll"],
-    )
-    assert "project_evidence" not in non_tech_cats
-    assert len(non_tech_cats) == 0
-
-    # Non-tech role but explicit require_project_links=True
+    # Explicit opt-in via require_project_links=True enables it
     forced_cats = explicit_link_requirements(
         role_name="Operations Associate",
         role_description="Logistics",
@@ -308,4 +304,102 @@ def test_preassigned_project_url_binds_repository_metadata(scorer):
     assert verif["statusCode"] == 200
     assert verif["isWorking"] is True
     assert verif["evidenceScore"] == 7.0
+
+
+def test_score_projects_without_domain_profile_does_not_cap_non_tech_roles(scorer):
+    projects = [
+        {
+            "title": "Campus Hiring Drive",
+            "description": "Coordinated outreach with 50+ colleges and optimized screening by 30% using automated tracking.",
+            "highlights": [
+                "Managed 500+ applicants end to end",
+                "Reduced turnaround time by 30%",
+                "Trained 12 student coordinators",
+                "Delivered weekly hiring reports",
+                "Built standardized rubric templates using Python scripts",
+            ],
+        }
+    ]
+    # Non-technical role_keywords: must NOT be capped at 21.0
+    result = scorer.score_projects(projects, role_keywords=["recruitment", "operations"])
+    eval_item = result["projectEvaluation"][0]
+    assert eval_item["linkVerification"]["status"] == "NO_LINK_PROVIDED"
+    assert eval_item["linkVerification"]["evidenceScore"] == 2.5
+    assert eval_item["score"] > 21.0
+
+
+@pytest.mark.asyncio
+async def test_github_validator_falls_back_on_403_429_and_marks_rate_limit_unverified():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import httpx
+    from src.utilities.link_validator import SmartLinkValidator
+
+    validator = SmartLinkValidator()
+
+    # 1. API returns 403 rate limit -> falls back to web -> web returns 200 -> verified!
+    client_fallback = SimpleNamespace(
+        get=AsyncMock(
+            side_effect=[
+                SimpleNamespace(status_code=403, json=lambda: {}),
+                SimpleNamespace(status_code=200, url="https://github.com/alice/demo"),
+            ]
+        )
+    )
+    res_ok = await validator.validate_github_url_async(client_fallback, "https://github.com/alice/demo")
+    assert res_ok["valid"] is True
+    assert res_ok["status_code"] == 200
+    assert client_fallback.get.await_count == 2
+
+    # 2. Both API and web return 429 -> unverified (NOT 404 / private repo)
+    client_429 = SimpleNamespace(
+        get=AsyncMock(
+            side_effect=[
+                SimpleNamespace(status_code=429, json=lambda: {}),
+                SimpleNamespace(status_code=429, url="https://github.com/alice/demo"),
+            ]
+        )
+    )
+    res_429 = await validator.validate_github_url_async(client_429, "https://github.com/alice/demo")
+    assert res_429["valid"] is False
+    assert res_429["unverified"] is True
+    assert res_429["status_code"] == 429
+    assert res_429.get("is_private_or_missing_repo") is not True
+
+    # 3. Timeout -> unverified (NOT 404)
+    client_timeout = SimpleNamespace(get=AsyncMock(side_effect=httpx.ReadTimeout("timed out")))
+    res_to = await validator.validate_github_url_async(client_timeout, "https://github.com/alice/demo")
+    assert res_to["valid"] is False
+    assert res_to["unverified"] is True
+    assert res_to["status_code"] == 0
+
+    # 4. Unverified (429) in ProjectScorer -> LINK_UNVERIFIED, not BROKEN_404 and not capped at 21.0
+    ps = ProjectScorer()
+    scored = ps._score_domain_aware(
+        [
+            {
+                "title": "Distributed Cache",
+                "description": "Built Redis-compatible cache in Python.",
+                "highlights": [
+                    "Implemented LRU eviction",
+                    "Reduced p99 latency by 40%",
+                    "Added async replication",
+                    "Benchmarked 10k req/s",
+                ],
+                "repository": {
+                    "present": True,
+                    "working": False,
+                    "unverified": True,
+                    "url": "https://github.com/alice/demo",
+                    "status_code": 429,
+                    "platform": "github",
+                },
+            }
+        ],
+        role_keywords=["python", "backend"],
+        domain_profile={"id": "software_engineering", "label": "Software Engineering"},
+    )
+    item = scored["projectEvaluation"][0]
+    assert item["linkVerification"]["status"] == "LINK_UNVERIFIED"
+    assert item["score"] > 21.0
 
