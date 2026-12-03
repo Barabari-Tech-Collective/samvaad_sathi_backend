@@ -88,8 +88,39 @@ def test_education_scorer_fallback_to_raw_resume_text():
     assert report["educationAnalysis"]["grade"]["present"] is True
     assert report["educationAnalysis"]["grade"]["score"] == 4
     assert "8.65" in report["educationAnalysis"]["grade"]["detectedValue"]
-    # Verify the grade is backfilled into records for display
-    assert records[0].get("grade") is not None
+    # Input records must never be mutated by score_education
+    assert records[0].get("grade") is None
+
+
+def test_education_scorer_ignores_unanchored_percentage_in_education_section():
+    scorer = EducationScorer()
+    records = [{"institution": "National Institute of Technology", "duration": "2020 - 2024"}]
+    raw_text = """
+    EDUCATION
+    National Institute of Technology | 2020 - 2024
+    Capstone project improved query latency by 85% and cut memory by 40%.
+    """
+    report = scorer.score_education(records, raw_resume_text=raw_text)
+    assert report["educationAnalysis"]["grade"]["present"] is False
+    assert report["educationAnalysis"]["grade"]["score"] == 0
+    assert report["totalScore"] == 6
+    assert records[0].get("grade") is None
+
+
+def test_skill_match_does_not_inflate_from_prose():
+    from src.services.ai_resume.bulk.evidence import build_category_evidence
+
+    evidence = build_category_evidence(
+        resume_text="I excel in fast-paced go-to-market and bi-weekly stakeholder syncs.",
+        parsed_resume_json={"skills": ["Python"]},
+        required_skills=["Go", "BI", "Excel", "Python"],
+        preferred_skills=[],
+        link_report={},
+        jev_report={},
+    )
+    skills_text = " ".join(item["text"] for item in evidence["skills"])
+    assert "Matched: Python" in skills_text
+    assert "Not evidenced: Go, BI, Excel" in skills_text
 
 
 def test_build_category_evidence_includes_cgpa():

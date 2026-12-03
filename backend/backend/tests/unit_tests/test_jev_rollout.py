@@ -278,6 +278,48 @@ def test_key_alone_does_not_enable_jev(monkeypatch):
     )
 
 
+def test_missing_evaluation_path_or_digest_fails_closed(monkeypatch):
+    monkeypatch.setattr(jev_client.settings, "JEV_API_KEY", "synthetic")
+    monkeypatch.setattr(jev_client.settings, "JEV_BULK_ATS_ROLLOUT_PERCENT", 100)
+    monkeypatch.setattr(jev_client.settings, "JEV_BULK_ATS_EVALUATION_PATH", "")
+    monkeypatch.setattr(jev_client.settings, "JEV_BULK_ATS_EVALUATION_SHA256", "")
+    assert jev_client._approved("batch:1") is False
+    assert isinstance(
+        jev_client.get_jev_provider(cohort_key="batch:1"), jev_client.StubJevProvider
+    )
+
+
+@pytest.mark.asyncio
+async def test_jev_failure_log_omits_exception_message(monkeypatch, caplog):
+    class FailingClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def system_one(self, **kwargs):
+            raise RuntimeError("sensitive-provider-request-body")
+
+    monkeypatch.setattr(jev_client, "AsyncTypeSafeClient", FailingClient)
+    provider = jev_client.JevClient("synthetic", None, "jev-latest", 1)
+    with caplog.at_level("WARNING"):
+        answers = await provider.evaluate(
+            resume_text="Synthetic",
+            parsed_resume_json={},
+            role_name="Test",
+            role_description="Test",
+            required_skills=[],
+            preferred_skills=[],
+        )
+    assert answers["needs_manual_review"].value is True
+    assert "RuntimeError" in caplog.text
+    assert "sensitive-provider-request-body" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_partial_sdk_result_degrades_to_manual_review(monkeypatch):
     class Client:

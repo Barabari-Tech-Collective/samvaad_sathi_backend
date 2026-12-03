@@ -9,6 +9,37 @@ from src.services.ai_resume.scoring.skill_normalizer import SkillNormalizer
 
 _normalizer = SkillNormalizer()
 
+def _build_aliases_by_canonical(matrix: dict[str, str]) -> dict[str, tuple[str, ...]]:
+    grouped: dict[str, list[str]] = {}
+    for alias, canon in matrix.items():
+        grouped.setdefault(canon, []).append(alias)
+    return {canon: tuple(aliases) for canon, aliases in grouped.items()}
+
+
+_ALIASES_BY_CANONICAL = _build_aliases_by_canonical(_normalizer.alias_matrix)
+
+# Common English words / short tokens that frequently appear in non-skill resume prose
+# (e.g. "go to market", "excel in", "bi-weekly") and must come from parsed skills, not raw prose.
+_PROSE_AMBIGUOUS_SKILLS = frozenset(
+    {
+        "excel",
+        "lead",
+        "agile",
+        "scrum",
+        "communication",
+        "management",
+        "leadership",
+        "teamwork",
+        "research",
+        "analysis",
+        "design",
+        "testing",
+        "support",
+        "sales",
+        "marketing",
+    }
+)
+
 _LABELS = {
     "skills": "Skills match",
     "education": "Education",
@@ -82,20 +113,10 @@ def _check_skill_match(
             if "excel" in cand_clean:
                 return True
 
-    # 4. Raw resume text search (Universal fallback across all roles and domains)
+    # 4. Raw resume text search (restricted to unambiguous phrases/tokens so prose words like "go", "bi", "excel" don't inflate matches)
     if resume_text:
         text_lower = resume_text.lower()
-
-        # If canonical is known, check canonical aliases in raw text
-        if req_canon and req_canon in normalizer.alias_matrix.values():
-            matching_aliases = [
-                alias for alias, canon in normalizer.alias_matrix.items() if canon == req_canon
-            ]
-            for alias in matching_aliases:
-                escaped = re.escape(alias)
-                pat = r"(?:^|(?<=[^a-zA-Z0-9_]))" + escaped + r"(?:$|(?=[^a-zA-Z0-9_]))"
-                if re.search(pat, text_lower):
-                    return True
+        search_target = req_no_paren if req_no_paren else req_clean
 
         # Special domain combinations:
         # e.g., "Advanced Excel": match "advanced excel", "excel (advanced)", "microsoft excel (advanced)"
@@ -103,14 +124,29 @@ def _check_skill_match(
             if re.search(r'(?i)\b(?:advanced\s+(?:ms\s+|microsoft\s+)?excel|(?:ms\s+|microsoft\s+)?excel\s*\(?advanced\)?)\b', resume_text):
                 return True
 
-        # e.g., "Microsoft Excel": match "microsoft excel" or "ms excel" or "excel"
+        # e.g., "Microsoft Excel": require explicit "microsoft excel" / "ms excel", never bare "excel" in prose
         if req_clean in {"microsoft excel", "excel", "ms excel"}:
-            if re.search(r'(?i)\b(?:microsoft\s+excel|ms\s+excel|excel)\b', resume_text):
+            if re.search(r'(?i)\b(?:microsoft\s+excel|ms\s+excel)\b', resume_text):
                 return True
+            if req_clean == "excel":
+                return False
 
-        # Flexible phrase search in raw resume text for any skill (supporting spaces, hyphens, slashes)
-        search_target = req_no_paren if req_no_paren else req_clean
-        if len(search_target) >= 2:
+        aliases_map = (
+            _ALIASES_BY_CANONICAL
+            if normalizer is _normalizer
+            else _build_aliases_by_canonical(normalizer.alias_matrix)
+        )
+        if req_canon and req_canon in aliases_map:
+            for alias in aliases_map[req_canon]:
+                if len(alias) < 4 or alias in _PROSE_AMBIGUOUS_SKILLS:
+                    continue
+                escaped = re.escape(alias)
+                pat = r"(?:^|(?<=[^a-zA-Z0-9_]))" + escaped + r"(?:$|(?=[^a-zA-Z0-9_]))"
+                if re.search(pat, text_lower):
+                    return True
+
+        # Flexible phrase search in raw resume text only for unambiguous tokens (>= 4 chars, non-prose)
+        if len(search_target) >= 4 and search_target not in _PROSE_AMBIGUOUS_SKILLS:
             escaped_words = [re.escape(w) for w in re.split(r'[\s\-_/]+', search_target) if w]
             if escaped_words:
                 flex_pattern = r'[\s\-_/]+'.join(escaped_words)
