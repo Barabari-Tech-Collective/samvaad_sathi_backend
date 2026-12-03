@@ -31,6 +31,9 @@ class TeamMember(Base):  # type: ignore
     removed_date: SQLAlchemyMapped[datetime.datetime | None] = sqlalchemy_mapped_column(
         sqlalchemy.DateTime(timezone=True), nullable=True
     )
+    created_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.Integer, sqlalchemy.ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
 
     created_at: SQLAlchemyMapped[datetime.datetime] = sqlalchemy_mapped_column(
         sqlalchemy.DateTime(timezone=True), nullable=False, server_default=sqlalchemy_functions.now()

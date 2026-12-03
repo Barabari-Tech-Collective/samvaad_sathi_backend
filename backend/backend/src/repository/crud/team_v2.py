@@ -32,20 +32,6 @@ class TeamDeleteStatus(str, enum.Enum):
     NOT_FOUND = "not_found"
 
 
-def format_access_role_display(role: str | None) -> str:
-    cleaned = (role or "").strip().replace("_", " ").lower()
-    cleaned = ALIASES.get(cleaned, cleaned)
-    if "creator" in cleaned or cleaned == "lead":
-        return "Creator"
-    elif cleaned in ("senior facilitator", "sr facilitator"):
-        return "Sr Facilitator"
-    elif cleaned in ("junior facilitator", "jr facilitator"):
-        return "Jr Facilitator"
-    elif cleaned in ("member", "team member"):
-        return "Team Member"
-    return role.strip().title() if role and role.strip() else "Team Member"
-
-
 def categorize_role(raw_role: str | None) -> str:
     cleaned = (raw_role or "").strip().replace("_", " ").lower()
     cleaned = ALIASES.get(cleaned, cleaned)
@@ -59,8 +45,54 @@ def categorize_role(raw_role: str | None) -> str:
         return "team_member"
 
 
+def _clean_purposes(raw) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen: dict[str, None] = {}
+    for p in raw:
+        if isinstance(p, str):
+            cleaned = p.strip()
+            if cleaned and cleaned not in seen:
+                seen[cleaned] = None
+    return list(seen.keys())
+
+
+def _merge_purposes(*lists) -> list[str]:
+    seen: dict[str, None] = {}
+    for items in lists:
+        for p in _clean_purposes(items):
+            seen.setdefault(p, None)
+    return list(seen.keys())
+
+
 class TeamCRUDRepository(BaseCRUDRepository):
-    
+    async def _resolve_creator_names(self, creator_ids: set[int | None]) -> dict[int, str]:
+        ids = sorted({uid for uid in creator_ids if isinstance(uid, int)})
+        if not ids:
+            return {}
+        stmt = select(User.id, User.name, User.email).where(User.id.in_(ids))
+        rows = (await self.async_session.execute(stmt)).all()
+        return {uid: (name or email) for uid, name, email in rows}
+
+    @staticmethod
+    def _serialize_member(member: TeamMember, user: User | None, created_by_name: str | None) -> dict:
+        return {
+            "id": member.id,
+            "user_id": member.user_id,
+            "team_id": member.team_id,
+            "name": user.name if user else "",
+            "email": user.email if user else "",
+            "avatar": None,
+            "access_role": member.access_role,
+            "purposes": member.purposes,
+            "domain": member.domain,
+            "colleges": member.colleges,
+            "status": member.status,
+            "created_at": member.created_at,
+            "created_by_name": created_by_name,
+            "removed_date": member.removed_date,
+        }
+
     async def get_all_teams(self, status: str = "active") -> list[dict]:
         """Fetch all teams with their active member counts, filtered by status."""
         stmt = (
@@ -90,65 +122,51 @@ class TeamCRUDRepository(BaseCRUDRepository):
             )
             mem_result = await self.async_session.execute(mem_stmt)
             for t_id, m_purposes in mem_result.all():
-                if isinstance(m_purposes, list):
-                    for p in m_purposes:
-                        if isinstance(p, str) and p.strip() and p.strip() not in team_purposes_map[t_id]:
-                            team_purposes_map[t_id].append(p.strip())
-        
+                team_purposes_map[t_id] = _merge_purposes(team_purposes_map[t_id], m_purposes)
+
+        creator_names = await self._resolve_creator_names(
+            {getattr(team, "created_by", None) for team, _ in rows}
+        )
+
         teams = []
         for team, member_count in rows:
-            purposes = list(team_purposes_map.get(team.id, []))
-            if team.description:
-                for part in team.description.split(","):
-                    p = part.strip()
-                    if p and p not in purposes:
-                        purposes.append(p)
-
+            purposes = _merge_purposes(getattr(team, "purposes", None), team_purposes_map.get(team.id, []))
+            creator_id = getattr(team, "created_by", None)
             teams.append({
                 "id": team.id,
                 "name": team.name,
                 "description": team.description,
                 "status": team.status,
                 "created_at": team.created_at,
-                "createdAt": team.created_at,
-                "memberCount": member_count,
                 "member_count": member_count,
                 "purposes": purposes,
-                "created_by_name": "Super Admin",
-                "createdByName": "Super Admin",
+                "created_by_name": creator_names.get(creator_id) if creator_id is not None else None,
             })
         return teams
 
-    async def create_team(self, team_data: TeamCreate) -> dict:
-        desc = team_data.description
-        if not desc and team_data.purposes:
-            desc = ", ".join(team_data.purposes)
-
+    async def create_team(self, team_data: TeamCreate, created_by: int | None = None) -> dict:
+        purposes = _clean_purposes(team_data.purposes)
         new_team = Team(
             name=team_data.name,
-            description=desc,
-            status="active"
+            description=team_data.description,
+            purposes=purposes or None,
+            status="active",
+            created_by=created_by,
         )
         self.async_session.add(new_team)
         await self.async_session.commit()
         await self.async_session.refresh(new_team)
 
-        purposes = list(team_data.purposes) if team_data.purposes else []
-        if not purposes and new_team.description:
-            purposes = [p.strip() for p in new_team.description.split(",") if p.strip()]
-
+        creator_names = await self._resolve_creator_names({created_by})
         return {
             "id": new_team.id,
             "name": new_team.name,
             "description": new_team.description,
             "status": new_team.status,
             "created_at": new_team.created_at,
-            "createdAt": new_team.created_at,
-            "memberCount": 0,
             "member_count": 0,
-            "purposes": purposes,
-            "created_by_name": "Super Admin",
-            "createdByName": "Super Admin",
+            "purposes": _clean_purposes(getattr(new_team, "purposes", None)),
+            "created_by_name": creator_names.get(created_by) if created_by is not None else None,
         }
 
     async def delete_team(self, team_id: int) -> TeamDeleteStatus:
@@ -206,46 +224,23 @@ class TeamCRUDRepository(BaseCRUDRepository):
         )
         result = await self.async_session.execute(stmt)
         rows = result.all()
-        
-        # Identify team lead or creator if present
-        lead_name = "Super Admin"
-        for member, user in rows:
-            r = (member.access_role or "").lower()
-            if "lead" in r or "creator" in r:
-                lead_name = user.name
-                break
 
+        creator_names = await self._resolve_creator_names(
+            {getattr(member, "created_by", None) for member, _ in rows}
+        )
         members = []
         for member, user in rows:
-            clean_r = (member.access_role or "").lower()
-            is_lead = "lead" in clean_r or "creator" in clean_r
-            created_by = "Super Admin" if is_lead else (lead_name or "Super Admin")
-
-            members.append({
-                "id": member.id,
-                "user_id": user.id,
-                "userId": user.id,
-                "team_id": member.team_id,
-                "teamId": member.team_id,
-                "name": user.name,
-                "email": user.email,
-                "avatar": None,
-                "access_role": format_access_role_display(member.access_role),
-                "accessRole": format_access_role_display(member.access_role),
-                "purposes": member.purposes if isinstance(member.purposes, list) else [],
-                "domain": member.domain,
-                "colleges": member.colleges if isinstance(member.colleges, list) else [],
-                "status": member.status,
-                "created_at": member.created_at,
-                "createdAt": member.created_at,
-                "created_by_name": created_by,
-                "createdByName": created_by,
-                "removed_date": member.removed_date,
-                "removedDate": member.removed_date,
-            })
+            creator_id = getattr(member, "created_by", None)
+            members.append(
+                self._serialize_member(
+                    member,
+                    user,
+                    creator_names.get(creator_id) if creator_id is not None else None,
+                )
+            )
         return members
 
-    async def add_team_member(self, team_id: int, member_data: TeamMemberCreate) -> dict:
+    async def add_team_member(self, team_id: int, member_data: TeamMemberCreate, created_by: int | None = None) -> dict:
         # 1. Verify team exists and is active
         team_stmt = select(Team).where(Team.id == team_id)
         team = (await self.async_session.execute(team_stmt)).scalar_one_or_none()
@@ -375,6 +370,8 @@ class TeamCRUDRepository(BaseCRUDRepository):
                 existing_member.purposes = member_data.purposes
                 existing_member.domain = member_data.domain
                 existing_member.colleges = assigned_colleges
+                if created_by is not None:
+                    existing_member.created_by = created_by
                 new_member = existing_member
             else:
                 new_member = TeamMember(
@@ -384,7 +381,8 @@ class TeamCRUDRepository(BaseCRUDRepository):
                     purposes=member_data.purposes,
                     domain=member_data.domain,
                     colleges=assigned_colleges,
-                    status='active'
+                    status='active',
+                    created_by=created_by,
                 )
                 self.async_session.add(new_member)
 
@@ -442,27 +440,13 @@ class TeamCRUDRepository(BaseCRUDRepository):
                         )
             raise local_err
         
-        return {
-            "id": new_member.id,
-            "user_id": user.id,
-            "userId": user.id,
-            "team_id": new_member.team_id,
-            "teamId": new_member.team_id,
-            "name": user.name,
-            "email": user.email,
-            "avatar": None,
-            "access_role": new_member.access_role,
-            "purposes": new_member.purposes,
-            "domain": new_member.domain,
-            "colleges": new_member.colleges,
-            "status": new_member.status,
-            "created_at": new_member.created_at,
-            "createdAt": new_member.created_at,
-            "created_by_name": "Super Admin",
-            "createdByName": "Super Admin",
-            "removed_date": new_member.removed_date,
-            "removedDate": new_member.removed_date,
-        }
+        creator_id = getattr(new_member, "created_by", None)
+        creator_names = await self._resolve_creator_names({creator_id})
+        return self._serialize_member(
+            new_member,
+            user,
+            creator_names.get(creator_id) if creator_id is not None else None,
+        )
 
     async def soft_delete_member(self, team_id: int, member_id: int) -> bool:
         stmt = select(TeamMember).where(TeamMember.id == member_id, TeamMember.team_id == team_id)
@@ -667,27 +651,13 @@ class TeamCRUDRepository(BaseCRUDRepository):
 
             raise local_err
             
-        return {
-            "id": member.id,
-            "user_id": member.user_id,
-            "userId": member.user_id,
-            "team_id": member.team_id,
-            "teamId": member.team_id,
-            "name": user.name if user else "",
-            "email": user.email if user else "",
-            "avatar": None,
-            "access_role": member.access_role,
-            "purposes": member.purposes,
-            "domain": member.domain,
-            "colleges": member.colleges,
-            "status": member.status,
-            "created_at": member.created_at,
-            "createdAt": member.created_at,
-            "created_by_name": "Super Admin",
-            "createdByName": "Super Admin",
-            "removed_date": member.removed_date,
-            "removedDate": member.removed_date,
-        }
+        creator_id = getattr(member, "created_by", None)
+        creator_names = await self._resolve_creator_names({creator_id})
+        return self._serialize_member(
+            member,
+            user,
+            creator_names.get(creator_id) if creator_id is not None else None,
+        )
 
     async def get_teams_summary(self) -> dict:
         """Fetch consolidated summary of teams, active members, role distribution, and team details."""
@@ -749,49 +719,36 @@ class TeamCRUDRepository(BaseCRUDRepository):
             mem_rows = (await self.async_session.execute(members_stmt)).all()
             for member, user in mem_rows:
                 t_id = member.team_id
-                if isinstance(member.purposes, list):
-                    for p in member.purposes:
-                        if isinstance(p, str) and p.strip() and p.strip() not in team_purposes[t_id]:
-                            team_purposes[t_id].append(p.strip())
+                team_purposes[t_id] = _merge_purposes(team_purposes[t_id], member.purposes)
                 clean_r = (member.access_role or "").lower()
                 is_lead_role = "lead" in clean_r or "creator" in clean_r
                 if t_id not in team_leads or is_lead_role:
-                    existing_lead = team_leads.get(t_id)
-                    if not existing_lead or is_lead_role:
-                        team_leads[t_id] = (user.name, user.email)
+                    team_leads[t_id] = (user.name, user.email)
+
+        creator_names = await self._resolve_creator_names(
+            {getattr(team, "created_by", None) for team, _ in team_rows}
+        )
 
         team_items = []
         for team, member_count in team_rows:
             lead_name, lead_email = team_leads.get(team.id, (None, None))
-            purposes = list(team_purposes.get(team.id, []))
-            if team.description:
-                for part in team.description.split(","):
-                    p = part.strip()
-                    if p and p not in purposes:
-                        purposes.append(p)
+            purposes = _merge_purposes(getattr(team, "purposes", None), team_purposes.get(team.id, []))
+            creator_id = getattr(team, "created_by", None)
 
             team_items.append({
                 "id": team.id,
                 "name": team.name,
                 "lead_name": lead_name,
-                "leadName": lead_name,
                 "lead_email": lead_email,
-                "leadEmail": lead_email,
                 "purposes": purposes,
                 "member_count": member_count,
-                "memberCount": member_count,
-                "created_by_name": "Super Admin",
-                "createdByName": "Super Admin",
+                "created_by_name": creator_names.get(creator_id) if creator_id is not None else None,
                 "created_at": team.created_at,
-                "createdAt": team.created_at,
             })
 
         return {
             "total_teams": total_teams,
-            "totalTeams": total_teams,
             "total_active_members": total_active_members,
-            "totalActiveMembers": total_active_members,
             "role_distribution": role_dist,
-            "roleDistribution": role_dist,
             "teams": team_items,
         }
