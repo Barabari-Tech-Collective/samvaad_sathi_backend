@@ -2641,3 +2641,197 @@ async def test_update_review_status_empty_comment_clears_it():
 
     assert updated.admin_comment == ""
 
+
+# --- Published-role edit path & revision column parity --------------------
+
+def _make_published_profile(**overrides):
+    from src.models.db.job_profile import JobProfile
+    from src.models.db.job_profile_question import JobProfileQuestion
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    q = JobProfileQuestion(
+        id=901,
+        job_profile_id=123,
+        question_text="Explain indexing in PostgreSQL.",
+        level=2,
+        difficulty="medium",
+        question_type="technical",
+        is_ai_generated=False,
+        keywords=["btree", "index"],
+        concepts_covered=["database"],
+        expected_answer="B-tree reduces lookup complexity.",
+        example_output="Index Scan using idx_users_email",
+        audio_url="https://example.test/q901.mp3",
+    )
+    fields = dict(
+        id=123,
+        job_name="Backend Engineer",
+        job_description="Build APIs",
+        company_name="Barabari",
+        experience_level="1-3 years",
+        skills=["Python", "FastAPI"],
+        course_ids=["course-1"],
+        additional_context="Focus on reliability",
+        category="Engineering",
+        employment_type="Full-time",
+        interview_mode="assessment",
+        result_release="review",
+        questions_per_interview=5,
+        authoring_mode="manual",
+        status="published",
+        published_at=now,
+        publication_snapshot={"version": 1},
+        content_revision=2,
+        created_by=7,
+        created_at=now,
+        updated_at=now,
+        questions=[q],
+    )
+    fields.update(overrides)
+    return JobProfile(**fields)
+
+
+def test_revision_column_copy_covers_every_model_column():
+    """No JobProfile or JobProfileQuestion column may be silently dropped."""
+    from sqlalchemy import inspect as sa_inspect
+    from src.models.db.job_profile import JobProfile
+    from src.models.db.job_profile_question import JobProfileQuestion
+    from src.repository.crud.job_profile import (
+        _PROFILE_COPY_EXCLUDED_COLUMNS,
+        _QUESTION_COPY_EXCLUDED_COLUMNS,
+        _copy_model_fields,
+    )
+
+    source = _make_published_profile()
+    copied_profile = _copy_model_fields(source, JobProfile, _PROFILE_COPY_EXCLUDED_COLUMNS)
+    all_profile_cols = {attr.key for attr in sa_inspect(JobProfile).mapper.column_attrs}
+    assert set(copied_profile.keys()) | _PROFILE_COPY_EXCLUDED_COLUMNS == all_profile_cols
+    assert copied_profile["result_release"] == "review"
+    assert copied_profile["skills"] == ["Python", "FastAPI"]
+    assert copied_profile["skills"] is not source.skills
+
+    copied_q = _copy_model_fields(source.questions[0], JobProfileQuestion, _QUESTION_COPY_EXCLUDED_COLUMNS)
+    all_q_cols = {attr.key for attr in sa_inspect(JobProfileQuestion).mapper.column_attrs}
+    assert set(copied_q.keys()) | _QUESTION_COPY_EXCLUDED_COLUMNS == all_q_cols
+    assert copied_q["keywords"] == ["btree", "index"]
+    assert copied_q["keywords"] is not source.questions[0].keywords
+
+
+@pytest.mark.asyncio
+async def test_published_role_edit_path_rejects_direct_review_and_revises_to_draft():
+    """Direct /review edits on a published role stay 409; /revise forks a clean draft."""
+    from types import SimpleNamespace
+    from src.api.routes.job_profiles_v2 import revise_job_profile, update_job_profile_review
+    from src.models.db.job_profile import JobProfile, JobProfileStatus
+    from src.models.db.job_profile_question import JobProfileQuestion
+    from src.repository.crud.job_profile import JobProfileCRUDRepository
+
+    published = _make_published_profile()
+    admin = SimpleNamespace(id=1, email="admin@example.test", is_admin=True, is_super_admin=False)
+    non_admin = SimpleNamespace(id=2, email="creator@example.test", is_admin=False, is_super_admin=False, role="creator")
+
+    # 1. Calling update_review_status directly on a published role must raise 409
+    repo_for_review = _review_repo_with(published)
+    with pytest.raises(fastapi.HTTPException) as exc:
+        await update_job_profile_review(
+            job_profile_id=123,
+            payload=JobProfileAdminReviewRequest(status=JobProfileStatus.CHANGES_REQUESTED, adminComment="Edit"),
+            current_admin=admin,
+            job_profile_repo=repo_for_review,
+        )
+    assert exc.value.status_code == 409
+
+    # 2. Non-admin cannot invoke /revise
+    with pytest.raises(fastapi.HTTPException) as exc_forbidden:
+        await revise_job_profile(
+            job_profile_id=123,
+            current_admin=non_admin,
+            job_profile_repo=repo_for_review,
+        )
+    assert exc_forbidden.value.status_code == 403
+
+    # 3. Repository create_revision copies all content fields & questions into a draft
+    added = []
+    next_id = iter([500, 9001])
+    lock_res = MagicMock()
+    lock_res.scalar_one_or_none = MagicMock(return_value=published)
+    existing_res = MagicMock()
+    existing_res.scalar_one_or_none = MagicMock(return_value=None)
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=[lock_res, existing_res])
+    session.add = MagicMock(side_effect=lambda obj: added.append(obj))
+
+    async def _flush():
+        for obj in added:
+            if getattr(obj, "id", None) is None:
+                obj.id = next(next_id)
+
+    session.flush = AsyncMock(side_effect=_flush)
+    session.commit = AsyncMock()
+
+    repo = JobProfileCRUDRepository(session)
+    created_draft = None
+
+    async def _get_by_id(*, job_profile_id: int):
+        nonlocal created_draft
+        draft = next(o for o in added if isinstance(o, JobProfile))
+        draft.questions = [o for o in added if isinstance(o, JobProfileQuestion)]
+        draft.created_at = draft.created_at or datetime.datetime.now(datetime.timezone.utc)
+        draft.updated_at = draft.updated_at or datetime.datetime.now(datetime.timezone.utc)
+        created_draft = draft
+        return draft
+
+    repo.get_by_id = _get_by_id
+
+    result = await revise_job_profile(
+        job_profile_id=123,
+        current_admin=admin,
+        job_profile_repo=repo,
+    )
+
+    assert result.id == 500
+    assert result.parentProfileId == 123
+    assert result.status == JobProfileStatus.DRAFT
+    assert result.contentRevision == 3
+    assert result.jobName == "Backend Engineer"
+    assert created_draft.result_release == "review"
+    assert created_draft.published_at is None
+    assert created_draft.publication_snapshot is None
+    assert len(created_draft.questions) == 1
+    assert created_draft.questions[0].job_profile_id == 500
+    assert created_draft.questions[0].audio_url == "https://example.test/q901.mp3"
+
+
+@pytest.mark.asyncio
+async def test_create_revision_reuses_existing_open_draft_and_rejects_unpublished():
+    from src.repository.crud.job_profile import JobProfileCRUDRepository
+
+    # Rejects unpublished profile with 409
+    draft_source = _review_profile(status="draft", published_at=None)
+    repo_draft = _review_repo_with(draft_source)
+    with pytest.raises(fastapi.HTTPException) as exc:
+        await repo_draft.create_revision(123)
+    assert exc.value.status_code == 409
+
+    # Reuses existing open draft if already present
+    published = _make_published_profile()
+    open_draft = _review_profile(id=500, parent_profile_id=123, status="draft")
+    lock_res = MagicMock()
+    lock_res.scalar_one_or_none = MagicMock(return_value=published)
+    existing_res = MagicMock()
+    existing_res.scalar_one_or_none = MagicMock(return_value=open_draft)
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=[lock_res, existing_res])
+    session.add = MagicMock()
+    session.commit = AsyncMock()
+    session.refresh = AsyncMock()
+
+    repo = JobProfileCRUDRepository(session)
+    reused = await repo.create_revision(123, admin_comment="Please adjust", status="changes_requested")
+    assert reused is open_draft
+    assert open_draft.admin_comment == "Please adjust"
+    assert open_draft.status == "changes_requested"
+    session.add.assert_not_called()
+
