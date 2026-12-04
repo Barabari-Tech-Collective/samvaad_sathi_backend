@@ -214,4 +214,57 @@ def test_only_from_informative_error_messages():
     assert "Chippe Vinay Kumar is already shared with the Placement Team" in exc2.value.detail
 
 
+@pytest.mark.asyncio
+async def test_who_is_enforces_program_and_placement_gates(monkeypatch):
+    from types import SimpleNamespace
+    from src.api.routes import bulk_ats_handoff as ho
+
+    async def _no_memberships(_user_id, _session):
+        return []
+
+    monkeypatch.setattr(ho, "get_user_active_memberships", _no_memberships)
+
+    # Global admin gets both
+    admin = SimpleNamespace(id=1, email="admin@example.test", is_admin=True, is_super_admin=False, role="admin")
+    assert await ho.who_is(admin, None) == ho.Who(program=True, placement=True)
+
+    # Generic Bulk ATS / junior facilitator user gets neither -> require() rejects with 403
+    plain_ats = SimpleNamespace(id=2, email="jr@example.test", is_admin=False, is_super_admin=False, role="jr_facilitator")
+    assert await ho.who_is(plain_ats, None) == ho.Who(program=False, placement=False)
+    with pytest.raises(HTTPException) as exc:
+        await ho.require(plain_ats, None, "program")
+    assert exc.value.status_code == 403
+    with pytest.raises(HTTPException) as exc:
+        await ho.require(plain_ats, None, "placement")
+    assert exc.value.status_code == 403
+
+    # Placement team member (is_placement_member via Placement team membership) gets placement=True only
+    placement_member_user = SimpleNamespace(id=3, email="pm@example.test", is_admin=False, is_super_admin=False, role=None)
+
+    async def _placement_memberships(_user_id, _session):
+        return [
+            (
+                SimpleNamespace(access_role="member", purposes=[], colleges=None),
+                SimpleNamespace(name="Placement Team"),
+            )
+        ]
+
+    monkeypatch.setattr(ho, "get_user_active_memberships", _placement_memberships)
+    assert await ho.who_is(placement_member_user, None) == ho.Who(program=False, placement=True)
+
+    # Program creator gets program=True only
+    program_creator_user = SimpleNamespace(id=4, email="pc@example.test", is_admin=False, is_super_admin=False, role=None)
+
+    async def _program_memberships(_user_id, _session):
+        return [
+            (
+                SimpleNamespace(access_role="creator", purposes=[], colleges=None),
+                SimpleNamespace(name="Program Team"),
+            )
+        ]
+
+    monkeypatch.setattr(ho, "get_user_active_memberships", _program_memberships)
+    assert await ho.who_is(program_creator_user, None) == ho.Who(program=True, placement=False)
+
+
 

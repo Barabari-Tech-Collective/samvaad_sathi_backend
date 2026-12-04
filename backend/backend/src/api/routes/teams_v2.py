@@ -76,7 +76,7 @@ async def create_team(
     current_user: User = fastapi.Depends(get_current_super_admin_user),
     team_repo: TeamCRUDRepository = fastapi.Depends(get_repository(repo_type=TeamCRUDRepository)),
 ) -> TeamResponse:
-    team = await team_repo.create_team(team_data)
+    team = await team_repo.create_team(team_data, created_by=current_user.id)
     return TeamResponse(**team)
 
 @router.get(
@@ -87,7 +87,7 @@ async def create_team(
     summary="Get teams governance summary",
 )
 async def get_teams_summary(
-    current_user: User = fastapi.Depends(get_current_user),
+    current_user: User = fastapi.Depends(get_current_admin_user),
     team_repo: TeamCRUDRepository = fastapi.Depends(get_repository(repo_type=TeamCRUDRepository)),
 ) -> TeamsSummaryResponse:
     summary = await team_repo.get_teams_summary()
@@ -188,7 +188,7 @@ async def add_member(
             detail="Team Lead or Administrator access required to manage members.",
         )
     try:
-        member = await team_repo.add_team_member(team_id, member_data)
+        member = await team_repo.add_team_member(team_id, member_data, created_by=current_user.id)
         return TeamMemberResponse(**member)
     except EntityDoesNotExist:
         raise fastapi.HTTPException(status_code=404, detail="Team not found")

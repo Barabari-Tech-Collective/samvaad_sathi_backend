@@ -80,6 +80,43 @@ class ProjectScorer:
             r"\b(?:\d+(?:\.\d+)?\s*%\s*|\d+\s*\+\s*|\d+\s*k\b|\d+\s*users\b|\d+\s*ms\b|\d+\s*x\b)",
             re.IGNORECASE,
         )
+        self._tech_keyword_re = re.compile(
+            r"(?:"
+            r"\b(?:sql|python|java|javascript|typescript|node\.?js|nodejs|react|next\.?js|angular|vue|"
+            r"golang|rust|php|ruby|django|flask|fastapi|spring|express|"
+            r"devops|docker|kubernetes|k8s|aws|azure|gcp|terraform|linux|"
+            r"data\s+analyst|data\s+scien\w+|data\s+engineer|analytics|power\s*bi|tableau|pandas|numpy|spark|"
+            r"machine\s+learning|deep\s+learning|tensorflow|pytorch|scikit|nlp|llm|"
+            r"developer|software\s+engineer|backend|frontend|full\s*stack|fullstack|sde|swe|programmer|"
+            r"mobile\s+(?:developer|engineer)|ios|android)\b|"
+            r"(?:c\+\+|c#|ci/cd)(?=\W|$)"
+            r")",
+            re.IGNORECASE,
+        )
+        self._non_tech_title_re = re.compile(
+            r"\b(?:sales|presales|pre-sales|business\s+development|account)\s+engineer\b",
+            re.IGNORECASE,
+        )
+
+    def _is_tech_or_data_role(
+        self,
+        domain_profile: Dict[str, Any] | None,
+        role_keywords: List[str] | None,
+    ) -> bool:
+        if domain_profile:
+            domain_id = str(domain_profile.get("id") or "").lower()
+            domain_label = str(domain_profile.get("label") or "").lower()
+            if any(k in domain_id for k in ("tech", "engineer", "data", "software")):
+                return True
+            if any(k in domain_label for k in ("tech", "engineer", "data", "software")):
+                return True
+        for kw in role_keywords or []:
+            text = str(kw)
+            if self._non_tech_title_re.search(text):
+                continue
+            if self._tech_keyword_re.search(text):
+                return True
+        return False
 
     def _classify_project_evidence(
         self,
@@ -176,6 +213,40 @@ class ProjectScorer:
                 "reason": "GitHub account verified, but this repository cannot be viewed publicly (returns 404). Evaluators cannot inspect the code.",
                 "actionableFix": "Repository exists but is set to private. Ask candidate to Make public or present their codebase during the technical interview.",
                 "scoreImpact": "Partial credit awarded (2.5/7.0). Repository code remains unverified until reviewed in interview.",
+            }
+
+        # 3b. LINK_UNVERIFIED (rate limit 401/403/429 or network timeout)
+        repo_unverified = bool(
+            isinstance(repo, dict)
+            and (repo.get("unverified") or repo.get("status_code") in (401, 403, 429))
+        )
+        dep_unverified = bool(
+            isinstance(deployment, dict)
+            and (deployment.get("unverified") or deployment.get("status_code") in (401, 403, 429))
+        )
+        if repo_unverified or dep_unverified:
+            source = repo if repo_unverified else deployment
+            code = source.get("status_code") if isinstance(source, dict) else None
+            platform = (
+                source.get("platform", "web")
+                if isinstance(source, dict) and source.get("platform")
+                else "web"
+            )
+            return {
+                "status": "LINK_UNVERIFIED",
+                "badgeType": "warning",
+                "submittedUrl": submitted_url,
+                "statusCode": code,
+                "platform": platform,
+                "isWorking": False,
+                "evidenceScore": 4.0,
+                "title": "Link Could Not Be Verified",
+                "reason": (
+                    f"Verification was rate-limited or timed out ({f'HTTP {code}' if code else 'timeout'}). "
+                    "The link was not marked broken."
+                ),
+                "actionableFix": "Automated check was rate-limited or timed out. Open the link manually during screening if needed.",
+                "scoreImpact": "Partial credit awarded (4.0/7.0) without applying a broken-link penalty.",
             }
 
         # URL provided but not working
@@ -292,6 +363,7 @@ class ProjectScorer:
                 domain_profile=domain_profile,
             )
 
+        is_tech_or_data = self._is_tech_or_data_role(None, role_keywords)
         scored_project_list = []
         cumulative_score = 0.0
 
@@ -346,14 +418,14 @@ class ProjectScorer:
 
             # Pillar 5: Verified Repository & Deployment Health (Max 7.0 pts)
             link_verif = self._classify_project_evidence(
-                project, project_url, is_tech_or_data=True
+                project, project_url, is_tech_or_data=is_tech_or_data
             )
             verification_pts = link_verif["evidenceScore"]
 
             raw_total = round(
                 context_pts + fw_pts + relevance_pts + metrics_pts + verification_pts, 1
             )
-            if link_verif["status"] != "VERIFIED_LIVE":
+            if is_tech_or_data and link_verif["status"] not in ("VERIFIED_LIVE", "LINK_UNVERIFIED"):
                 project_total = min(raw_total, 21.0)
             else:
                 project_total = min(raw_total, 35.0)
@@ -455,17 +527,7 @@ class ProjectScorer:
             "outcome",
             "result",
         }
-        domain_id = str(domain_profile.get("id") or "").lower()
-        domain_label = str(domain_profile.get("label") or "").lower()
-        is_tech_or_data = (
-            any(k in domain_id for k in ("tech", "engineer", "data", "software"))
-            or any(k in domain_label for k in ("tech", "engineer", "data", "software"))
-            or any(
-                k in kw.lower()
-                for kw in normalized_keywords
-                for k in ("sql", "python", "java", "react", "data", "developer", "engineer", "backend", "frontend", "sde")
-            )
-        )
+        is_tech_or_data = self._is_tech_or_data_role(domain_profile, role_keywords)
         evaluations: list[Dict[str, Any]] = []
         total = 0.0
 
@@ -527,8 +589,8 @@ class ProjectScorer:
             raw_total = round(
                 clarity + ownership + relevance + outcomes + evidence, 1
             )
-            # Cap unverified technical projects at 60% (21.0 / 35.0)
-            if is_tech_or_data and link_verif["status"] != "VERIFIED_LIVE":
+            # Cap unverified technical projects at 60% (21.0 / 35.0), unless link check was rate-limited/timed out
+            if is_tech_or_data and link_verif["status"] not in ("VERIFIED_LIVE", "LINK_UNVERIFIED"):
                 project_total = min(raw_total, 21.0)
             else:
                 project_total = min(raw_total, 35.0)

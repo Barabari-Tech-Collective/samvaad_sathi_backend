@@ -229,6 +229,7 @@ class ProjectLinkMapper:
                 proj["repository"] = {
                     "present": True,
                     "working": is_valid,
+                    "unverified": bool(repo_data.get("unverified")),
                     "url": best_repo,
                     "status_code": repo_data.get("status_code"),
                     "is_private_or_missing_repo": bool(repo_data.get("is_private_or_missing_repo")),
@@ -249,6 +250,7 @@ class ProjectLinkMapper:
                 proj["deployment"] = {
                     "present": True,
                     "working": is_valid,
+                    "unverified": bool(dep_data.get("unverified")),
                     "url": best_deployment,
                     "status_code": dep_data.get("status_code"),
                     "is_sleeping_or_timeout": bool(dep_data.get("is_sleeping_or_timeout")),

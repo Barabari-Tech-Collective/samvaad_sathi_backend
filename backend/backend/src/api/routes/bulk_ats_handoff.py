@@ -32,7 +32,20 @@ SCREENED = ("screened", "in_program_review", "approved_for_placement")
 CARD = {"waiting": "shared_with_placement", "info": "needs_info", "accepted": "accepted_in_placement", "sent": "referred_to_hr", "declined": "rejected"}
 LANDING = "/dashboard/samvaad/opportunities"
 PROGRAM_ROLES = {"sr facilitator", "senior facilitator", "program lead", "program manager", "lead", "team lead", "creator"}
-PLACEMENT_ROLES = {"placement lead", "placement_lead", "placement creator", "placement staff", "placement_staff", "placement coordinator", "placement_coordinator", "recruiter"}
+PLACEMENT_ROLES = {
+    "placement lead",
+    "placement_lead",
+    "placement creator",
+    "placement staff",
+    "placement_staff",
+    "placement coordinator",
+    "placement_coordinator",
+    "placement member",
+    "placement_member",
+    "placement com",
+    "partnership staff",
+    "recruiter",
+}
 
 
 class Who(pydantic.BaseModel):
@@ -41,7 +54,18 @@ class Who(pydantic.BaseModel):
 
 
 async def who_is(user, session) -> Who:
-    return Who(program=True, placement=True)
+    if is_admin_user(user):
+        return Who(program=True, placement=True)
+    role = normalize_role(getattr(user, "_token_role", "") or getattr(user, "role", ""))
+    program, placement = role in PROGRAM_ROLES, role in PLACEMENT_ROLES
+    memberships = await get_user_active_memberships(user.id, session)
+    if memberships:
+        perms = calculate_user_permissions(user, memberships)
+        program = program or bool(perms.get("can_review_program_handoff"))
+        placement = placement or bool(
+            perms.get("is_placement_team") or perms.get("is_placement_member")
+        )
+    return Who(program=program, placement=placement)
 
 
 async def require(user, session, team: str) -> Who:

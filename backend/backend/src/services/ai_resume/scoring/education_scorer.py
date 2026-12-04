@@ -21,10 +21,12 @@ class EducationScorer:
         # Regex to filter out empty date strings or placeholders
         self.date_pattern = re.compile(r'\b(?:19|20)\d{2}\b|\b(?:present|current)\b', re.IGNORECASE)
 
-    def _extract_cgpa_from_text(self, text: str) -> str | None:
+    def _extract_cgpa_from_text(self, text: str, *, allow_bare: bool = False) -> str | None:
         """
         Extracts CGPA, GPA, CPI, or percentage from raw or structured text.
-        Returns a clean formatted string representation or None.
+        When ``allow_bare`` is False (free-form prose / education section text),
+        requires an explicit academic anchor (CGPA/GPA/percentage label or /10, /4.0 denominator)
+        so standalone numbers like "improved latency by 85%" are never misread as grades.
         """
         if not text or not isinstance(text, str):
             return None
@@ -40,7 +42,8 @@ class EducationScorer:
 
         # 2. Look for suffix patterns: "8.7 CGPA", "8.7/10 CGPA", "85% marks"
         suffix_match = re.search(
-            r'(?i)\b(\d{1,2}(?:\.\d{1,2})?\s*(?:/\s*(?:10(?:\.0)?|4(?:\.0)?))?\s*(?:cgpa|cpi|sgpa|gpa))\b',
+            r'(?i)\b(\d{1,2}(?:\.\d{1,2})?\s*(?:/\s*(?:10(?:\.0)?|4(?:\.0)?))?\s*(?:cgpa|cpi|sgpa|gpa)|'
+            r'\d{2}(?:\.\d{1,2})?\s*%\s*(?:marks?|aggregate|score))\b',
             text,
         )
         if suffix_match:
@@ -54,15 +57,16 @@ class EducationScorer:
         if denom_match:
             return denom_match.group(0).strip()
 
-        # 4. Standalone percentage: "85%" or "85.4%"
-        pct_match = re.search(r'\b(\d{2}(?:\.\d{1,2})?\s*%)\b', text)
-        if pct_match:
-            return pct_match.group(0).strip()
+        if allow_bare:
+            # 4. Standalone percentage: "85%" or "85.4%" (only inside dedicated grade fields)
+            pct_match = re.search(r'\b(\d{2}(?:\.\d{1,2})?\s*%)\b', text)
+            if pct_match:
+                return pct_match.group(0).strip()
 
-        # 5. Generic decimal match (e.g. when text is already just a number like "8.5")
-        gen_match = self.cgpa_pattern.search(text)
-        if gen_match:
-            return gen_match.group(0).strip()
+            # 5. Generic decimal match (e.g. when dedicated grade field is just "8.5")
+            gen_match = self.cgpa_pattern.search(text)
+            if gen_match:
+                return gen_match.group(0).strip()
 
         return None
 
@@ -120,26 +124,24 @@ class EducationScorer:
             for key in ("grade", "cgpa", "gpa", "cpi", "sgpa", "percentage", "percent", "marks", "score", "result"):
                 raw_val = record.get(key)
                 if raw_val is not None:
-                    extracted = self._extract_cgpa_from_text(str(raw_val))
+                    extracted = self._extract_cgpa_from_text(str(raw_val), allow_bare=True)
                     if extracted:
                         has_cgpa = True
                         detected_cgpa = extracted
-                        record["grade"] = detected_cgpa
                         break
 
-            # 4. If not found in explicit keys, check degree/field/description strings
+            # 4. If not found in explicit keys, check degree/field/description strings (anchored only)
             if not has_cgpa:
                 for key in ("degree", "field", "description", "details"):
                     aux_val = record.get(key)
                     if aux_val and isinstance(aux_val, str):
-                        extracted = self._extract_cgpa_from_text(aux_val)
+                        extracted = self._extract_cgpa_from_text(aux_val, allow_bare=False)
                         if extracted:
                             has_cgpa = True
                             detected_cgpa = extracted
-                            record["grade"] = detected_cgpa
                             break
 
-        # Fallback 5: If CGPA was not captured in parsed structured records, check raw_resume_text
+        # Fallback 5: If CGPA was not captured in parsed structured records, check raw_resume_text (anchored only)
         if not has_cgpa and raw_resume_text and isinstance(raw_resume_text, str):
             # Prioritize searching an education section
             edu_section_match = re.search(
@@ -147,33 +149,17 @@ class EducationScorer:
                 raw_resume_text,
             )
             if edu_section_match:
-                extracted = self._extract_cgpa_from_text(edu_section_match.group(1))
+                extracted = self._extract_cgpa_from_text(edu_section_match.group(1), allow_bare=False)
                 if extracted:
                     has_cgpa = True
                     detected_cgpa = extracted
 
             # If still not found, check anchored CGPA keywords across full resume text
             if not has_cgpa:
-                kw_match = re.search(
-                    r'(?i)\b(?:cgpa|cpi|sgpa|gpa|percentage|percent|aggregate)\s*[:\-–=]?\s*'
-                    r'(\d{1,2}(?:\.\d{1,2})?\s*(?:/\s*(?:10(?:\.0)?|4(?:\.0)?|100))?|\d{2}(?:\.\d{1,2})?\s*%)',
-                    raw_resume_text,
-                )
-                if kw_match:
+                extracted = self._extract_cgpa_from_text(raw_resume_text, allow_bare=False)
+                if extracted:
                     has_cgpa = True
-                    detected_cgpa = kw_match.group(0).strip()
-                else:
-                    suffix_match = re.search(
-                        r'(?i)\b(\d{1,2}(?:\.\d{1,2})?\s*(?:/\s*(?:10(?:\.0)?|4(?:\.0)?))?\s*(?:cgpa|cpi|sgpa|gpa))\b',
-                        raw_resume_text,
-                    )
-                    if suffix_match:
-                        has_cgpa = True
-                        detected_cgpa = suffix_match.group(0).strip()
-
-            # If found from raw text, backfill into the first record so evidence display captures it
-            if has_cgpa and records and isinstance(records[0], dict):
-                records[0]["grade"] = detected_cgpa
+                    detected_cgpa = extracted
 
         # Fallback 6: If institution or duration is missing and records was empty, check raw text
         if not has_institution and raw_resume_text and isinstance(raw_resume_text, str):

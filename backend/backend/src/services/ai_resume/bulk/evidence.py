@@ -9,6 +9,64 @@ from src.services.ai_resume.scoring.skill_normalizer import SkillNormalizer
 
 _normalizer = SkillNormalizer()
 
+def _build_aliases_by_canonical(matrix: dict[str, str]) -> dict[str, tuple[str, ...]]:
+    grouped: dict[str, list[str]] = {}
+    for alias, canon in matrix.items():
+        grouped.setdefault(canon, []).append(alias)
+    return {canon: tuple(aliases) for canon, aliases in grouped.items()}
+
+
+_ALIASES_BY_CANONICAL = _build_aliases_by_canonical(_normalizer.alias_matrix)
+
+# Common English words / short ambiguous tokens that frequently appear in non-skill resume prose
+# (e.g. "go to market", "excel in", "bi-weekly") and must come from parsed skills or an explicit
+# skills-list line, not arbitrary prose. Short unambiguous tech tokens (sql, aws, git, css, php, c++,
+# vue, ios) are intentionally NOT in this set.
+_PROSE_AMBIGUOUS_SKILLS = frozenset(
+    {
+        "go",
+        "bi",
+        "r",
+        "c",
+        "it",
+        "ai",
+        "ml",
+        "ui",
+        "ux",
+        "qa",
+        "hr",
+        "pm",
+        "ops",
+        "excel",
+        "lead",
+        "agile",
+        "scrum",
+        "communication",
+        "management",
+        "leadership",
+        "teamwork",
+        "research",
+        "analysis",
+        "design",
+        "testing",
+        "support",
+        "sales",
+        "marketing",
+    }
+)
+
+_SKILLS_LINE_RE = re.compile(
+    r"^(?:technical\s+skills|core\s+skills|skills|tools|technologies|tech\s+stack|"
+    r"languages|frameworks|core\s+competencies|competencies)\s*[:\-–]",
+    re.IGNORECASE,
+)
+
+
+def _extract_skills_lines(resume_text: str) -> str:
+    return "\n".join(
+        line for line in resume_text.splitlines() if _SKILLS_LINE_RE.match(line.strip())
+    ).lower()
+
 _LABELS = {
     "skills": "Skills match",
     "education": "Education",
@@ -82,20 +140,13 @@ def _check_skill_match(
             if "excel" in cand_clean:
                 return True
 
-    # 4. Raw resume text search (Universal fallback across all roles and domains)
+    # 4. Raw resume text search: unambiguous tech tokens (including short ones like SQL, AWS, Git,
+    # CSS, PHP, C++, Vue, iOS) match anywhere with word boundaries; ambiguous prose tokens only match
+    # on explicit skills-list lines (or via explicit "Microsoft Excel" / "MS Excel" / "Advanced Excel").
     if resume_text:
         text_lower = resume_text.lower()
-
-        # If canonical is known, check canonical aliases in raw text
-        if req_canon and req_canon in normalizer.alias_matrix.values():
-            matching_aliases = [
-                alias for alias, canon in normalizer.alias_matrix.items() if canon == req_canon
-            ]
-            for alias in matching_aliases:
-                escaped = re.escape(alias)
-                pat = r"(?:^|(?<=[^a-zA-Z0-9_]))" + escaped + r"(?:$|(?=[^a-zA-Z0-9_]))"
-                if re.search(pat, text_lower):
-                    return True
+        skills_lines_lower = _extract_skills_lines(resume_text)
+        search_target = req_no_paren if req_no_paren else req_clean
 
         # Special domain combinations:
         # e.g., "Advanced Excel": match "advanced excel", "excel (advanced)", "microsoft excel (advanced)"
@@ -103,20 +154,43 @@ def _check_skill_match(
             if re.search(r'(?i)\b(?:advanced\s+(?:ms\s+|microsoft\s+)?excel|(?:ms\s+|microsoft\s+)?excel\s*\(?advanced\)?)\b', resume_text):
                 return True
 
-        # e.g., "Microsoft Excel": match "microsoft excel" or "ms excel" or "excel"
+        # e.g., "Microsoft Excel": require explicit "microsoft excel" / "ms excel", or skills-list line for bare "excel"
         if req_clean in {"microsoft excel", "excel", "ms excel"}:
-            if re.search(r'(?i)\b(?:microsoft\s+excel|ms\s+excel|excel)\b', resume_text):
+            if re.search(r'(?i)\b(?:microsoft\s+excel|ms\s+excel)\b', resume_text):
                 return True
+            if req_clean == "excel":
+                return bool(
+                    skills_lines_lower
+                    and re.search(r"(?:^|(?<=[^a-zA-Z0-9_]))excel(?:$|(?=[^a-zA-Z0-9_]))", skills_lines_lower)
+                )
 
-        # Flexible phrase search in raw resume text for any skill (supporting spaces, hyphens, slashes)
-        search_target = req_no_paren if req_no_paren else req_clean
-        if len(search_target) >= 2:
-            escaped_words = [re.escape(w) for w in re.split(r'[\s\-_/]+', search_target) if w]
-            if escaped_words:
-                flex_pattern = r'[\s\-_/]+'.join(escaped_words)
-                pat = r"(?i)(?:^|(?<=[^a-zA-Z0-9_]))" + flex_pattern + r"(?:$|(?=[^a-zA-Z0-9_]))"
-                if re.search(pat, text_lower):
+        aliases_map = (
+            _ALIASES_BY_CANONICAL
+            if normalizer is _normalizer
+            else _build_aliases_by_canonical(normalizer.alias_matrix)
+        )
+        if req_canon and req_canon in aliases_map:
+            for alias in aliases_map[req_canon]:
+                if not alias:
+                    continue
+                target_text = skills_lines_lower if alias in _PROSE_AMBIGUOUS_SKILLS else text_lower
+                if not target_text:
+                    continue
+                escaped = re.escape(alias)
+                pat = r"(?:^|(?<=[^a-zA-Z0-9_]))" + escaped + r"(?:$|(?=[^a-zA-Z0-9_]))"
+                if re.search(pat, target_text):
                     return True
+
+        # Flexible phrase search in raw resume text (ambiguous tokens restricted to skills lines)
+        if len(search_target) >= 2:
+            target_text = skills_lines_lower if search_target in _PROSE_AMBIGUOUS_SKILLS else text_lower
+            if target_text:
+                escaped_words = [re.escape(w) for w in re.split(r'[\s\-_/]+', search_target) if w]
+                if escaped_words:
+                    flex_pattern = r'[\s\-_/]+'.join(escaped_words)
+                    pat = r"(?i)(?:^|(?<=[^a-zA-Z0-9_]))" + flex_pattern + r"(?:$|(?=[^a-zA-Z0-9_]))"
+                    if re.search(pat, target_text):
+                        return True
 
     return False
 

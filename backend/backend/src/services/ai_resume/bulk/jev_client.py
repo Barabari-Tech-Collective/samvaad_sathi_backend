@@ -200,9 +200,7 @@ class JevClient(JevProvider):
     ):
         self._api_key = api_key
         self._base_url = base_url
-        if not model or model.strip().lower() in ("typesafe-1", "typesafe", ""):
-            model = "jev-latest"
-        self._model = model
+        self._model = (model or "").strip() or None
         self._timeout = timeout
         self._cohort_key = cohort_key
 
@@ -250,9 +248,9 @@ class JevClient(JevProvider):
             ) as client:
                 result = await client.system_one(state=state, questions=QUESTIONS)
         except Exception as error:  # SDK transport errors may not be TypeSafeError.
-            # SDK exception strings/bodies can contain provider request data.
+            # SDK exception strings/bodies can contain provider request data; log type only.
             logger.warning(
-                "Jev unavailable (%s: %s); manual review required", type(error).__name__, error
+                "Jev unavailable (%s); manual review required", type(error).__name__
             )
             return await StubJevProvider().evaluate()
 
@@ -319,16 +317,16 @@ def _validated_answers(result) -> dict[str, JevAnswer]:
 
 
 def _approved(cohort_key: str, *, segment: str | None = None) -> bool:
-    if settings.JEV_BULK_ATS_EVALUATION_PATH and settings.JEV_BULK_ATS_EVALUATION_SHA256:
-        return rollout_allowed(
-            path=settings.JEV_BULK_ATS_EVALUATION_PATH,
-            digest=settings.JEV_BULK_ATS_EVALUATION_SHA256,
-            model=settings.JEV_MODEL,
-            percent=settings.JEV_BULK_ATS_ROLLOUT_PERCENT,
-            cohort_key=cohort_key,
-            segment=segment,
-        )
-    return bool(settings.JEV_API_KEY) and settings.JEV_BULK_ATS_ROLLOUT_PERCENT > 0
+    if not settings.JEV_BULK_ATS_EVALUATION_PATH or not settings.JEV_BULK_ATS_EVALUATION_SHA256:
+        return False
+    return rollout_allowed(
+        path=settings.JEV_BULK_ATS_EVALUATION_PATH,
+        digest=settings.JEV_BULK_ATS_EVALUATION_SHA256,
+        model=settings.JEV_MODEL,
+        percent=settings.JEV_BULK_ATS_ROLLOUT_PERCENT,
+        cohort_key=cohort_key,
+        segment=segment,
+    )
 
 
 def get_jev_provider(*, cohort_key: str = "") -> JevProvider:
@@ -336,7 +334,7 @@ def get_jev_provider(*, cohort_key: str = "") -> JevProvider:
         return JevClient(
             api_key=settings.JEV_API_KEY,
             base_url=settings.JEV_API_BASE_URL or None,
-            model=settings.JEV_MODEL or "jev-latest",
+            model=settings.JEV_MODEL,
             timeout=settings.JEV_TIMEOUT_SECONDS,
             cohort_key=cohort_key,
         )

@@ -3,8 +3,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
-from src.services.feature_access import permits, route_operation, validate_permissions
-from src.api.routes.feature_access import PermissionUpdate, update
+from src.services.feature_access import CATALOGUE, permits, route_operation, validate_permissions
+from src.api.routes.feature_access import PermissionUpdate, me, update
 
 @pytest.mark.parametrize("policy,allowed", [(None, True), ({}, False), ({"teams":["read"]}, True), ({"teams":["delete"]}, False), ({"unknown":["read"]}, False)])
 def test_personal_read_policy(policy, allowed):
@@ -59,3 +59,47 @@ async def test_assignment_audited_and_version_incremented():
     assert response["permissions"] == {} and response["version"] == 1
     assert session.add.call_args.args[0].event_metadata["before"] is None
     session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_me_returns_real_admin_flag_and_least_privilege_permissions():
+    staff_unset = SimpleNamespace(
+        id=10,
+        email="staff@example.test",
+        is_admin=False,
+        is_super_admin=False,
+        role="facilitator",
+        feature_permissions=None,
+        feature_permissions_version=0,
+    )
+    unset_payload = await me(staff_unset)
+    assert unset_payload["administrator"] is False
+    assert unset_payload["permissions"] is None
+    assert unset_payload["catalogue"] == CATALOGUE
+
+    staff_scoped = SimpleNamespace(
+        id=11,
+        email="scoped@example.test",
+        is_admin=False,
+        is_super_admin=False,
+        role="facilitator",
+        feature_permissions={"course_workspace": ["read"]},
+        feature_permissions_version=2,
+    )
+    scoped_payload = await me(staff_scoped)
+    assert scoped_payload["administrator"] is False
+    assert scoped_payload["permissions"] == {"course_workspace": ["read"]}
+    assert set(scoped_payload["permissions"].keys()) == {"course_workspace"}
+
+    admin_user = SimpleNamespace(
+        id=12,
+        email="admin@example.test",
+        is_admin=True,
+        is_super_admin=False,
+        role="admin",
+        feature_permissions=None,
+        feature_permissions_version=0,
+    )
+    admin_payload = await me(admin_user)
+    assert admin_payload["administrator"] is True
+    assert admin_payload["permissions"] is None

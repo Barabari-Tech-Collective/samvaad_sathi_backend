@@ -1,11 +1,55 @@
-from src.models.db import JobProfileQuestion
+import copy
+import datetime
 from typing import List, Optional
+
+import fastapi
 import sqlalchemy
-from sqlalchemy import exists, select, func
-from sqlalchemy.orm import aliased
+from sqlalchemy import exists, func, inspect as sa_inspect, select
+from sqlalchemy.orm import aliased, selectinload
+
+from src.models.db import JobProfileQuestion
 from src.models.db.job_profile import JobProfile, JobProfileStatus
 from src.repository.crud.base import BaseCRUDRepository
 from src.services.interview_eligibility import LEVEL_TO_DIFFICULTY
+
+# Lifecycle, identity, and async-generation columns that belong to a single
+# publication row and must not be carried over when creating a draft copy/revision.
+_PROFILE_COPY_EXCLUDED_COLUMNS = frozenset(
+    {
+        "id",
+        "status",
+        "content_revision",
+        "published_at",
+        "publication_snapshot",
+        "parent_profile_id",
+        "generation_token",
+        "generation_result_count",
+        "generation_state",
+        "generation_error",
+        "admin_comment",
+        "submitted_at",
+        "created_by",
+        "created_at",
+        "updated_at",
+    }
+)
+
+_QUESTION_COPY_EXCLUDED_COLUMNS = frozenset(
+    {
+        "id",
+        "job_profile_id",
+        "created_at",
+    }
+)
+
+
+def _copy_model_fields(instance, model_cls, excluded: frozenset[str]) -> dict:
+    """Deep-copy all mapped columns on `model_cls` except excluded lifecycle/identity fields."""
+    return {
+        attr.key: copy.deepcopy(getattr(instance, attr.key, None))
+        for attr in sa_inspect(model_cls).mapper.column_attrs
+        if attr.key not in excluded
+    }
 
 # A template is intentionally a four-level question bank.  Each level may hold
 # up to 50 questions, giving a creator a valid 200-question bank.  A single
@@ -161,9 +205,6 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         return profile
 
     async def clone_profile(self, profile_id: int, *, user_id: int, purpose: str):
-        import copy
-        import fastapi
-
         profile = await self.lock_profile(profile_id)
         if profile is None:
             raise fastapi.HTTPException(404, "Template not found")
@@ -171,22 +212,8 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
             raise fastapi.HTTPException(
                 409, "A new version must keep its original purpose."
             )
-        fields = (
-            "job_name",
-            "job_description",
-            "company_name",
-            "experience_level",
-            "skills",
-            "additional_context",
-            "category",
-            "employment_type",
-            "interview_mode",
-            "questions_per_interview",
-            "authoring_mode",
-            "course_ids",
-        )
         draft = JobProfile(
-            **{field: copy.deepcopy(getattr(profile, field)) for field in fields},
+            **_copy_model_fields(profile, JobProfile, _PROFILE_COPY_EXCLUDED_COLUMNS),
             parent_profile_id=profile.id,
             status=JobProfileStatus.DRAFT,
             created_by=user_id,
@@ -194,22 +221,10 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         self.async_session.add(draft)
         await self.async_session.flush()
         for q in profile.questions:
-            fields = (
-                "question_text",
-                "level",
-                "difficulty",
-                "question_type",
-                "is_ai_generated",
-                "keywords",
-                "concepts_covered",
-                "expected_answer",
-                "example_output",
-                "audio_url",
-            )
             self.async_session.add(
                 JobProfileQuestion(
                     job_profile_id=draft.id,
-                    **{field: copy.deepcopy(getattr(q, field)) for field in fields},
+                    **_copy_model_fields(q, JobProfileQuestion, _QUESTION_COPY_EXCLUDED_COLUMNS),
                 )
             )
         await self.async_session.commit()
@@ -606,11 +621,6 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         admin_comment: str | None = None,
         status: str = "draft",
     ) -> JobProfile | None:
-        import datetime
-        import fastapi
-        from sqlalchemy.orm import selectinload
-        from src.models.db.job_profile_question import JobProfileQuestion
-
         profile = await self.lock_profile(profile_id)
         if profile is None:
             return None
@@ -642,18 +652,7 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
             return existing_draft
 
         new_revision_profile = JobProfile(
-            job_name=profile.job_name,
-            job_description=profile.job_description,
-            company_name=profile.company_name,
-            experience_level=profile.experience_level,
-            skills=list(profile.skills or []) if profile.skills else [],
-            additional_context=profile.additional_context,
-            category=profile.category,
-            employment_type=profile.employment_type,
-            interview_mode=profile.interview_mode,
-            questions_per_interview=profile.questions_per_interview,
-            authoring_mode=profile.authoring_mode,
-            course_ids=list(profile.course_ids or []) if getattr(profile, "course_ids", None) else None,
+            **_copy_model_fields(profile, JobProfile, _PROFILE_COPY_EXCLUDED_COLUMNS),
             status=status or "draft",
             admin_comment=admin_comment,
             created_by=profile.created_by,
@@ -664,25 +663,15 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         await self.async_session.flush()
 
         for q in profile.questions:
-            new_q = JobProfileQuestion(
-                job_profile_id=new_revision_profile.id,
-                question_text=q.question_text,
-                level=q.level,
-                difficulty=q.difficulty,
-                question_type=q.question_type,
-                is_ai_generated=q.is_ai_generated,
-                keywords=list(q.keywords or []) if q.keywords else [],
-                concepts_covered=list(q.concepts_covered or []) if q.concepts_covered else [],
-                expected_answer=q.expected_answer,
-                example_output=q.example_output,
-                audio_url=getattr(q, "audio_url", None),
+            self.async_session.add(
+                JobProfileQuestion(
+                    job_profile_id=new_revision_profile.id,
+                    **_copy_model_fields(q, JobProfileQuestion, _QUESTION_COPY_EXCLUDED_COLUMNS),
+                )
             )
-            self.async_session.add(new_q)
 
         await self.async_session.commit()
-        stmt_new = select(JobProfile).options(selectinload(JobProfile.questions)).where(JobProfile.id == new_revision_profile.id)
-        res_new = await self.async_session.execute(stmt_new)
-        return res_new.scalar_one_or_none()
+        return await self.get_by_id(job_profile_id=new_revision_profile.id)
 
     async def update_review_status(
         self,
