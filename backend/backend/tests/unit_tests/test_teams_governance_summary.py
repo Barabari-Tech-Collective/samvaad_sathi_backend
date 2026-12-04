@@ -356,3 +356,33 @@ async def test_repo_get_teams_summary_uses_real_purposes_and_creator():
     assert summary["teams"][0]["lead_email"] == "lead@example.test"
     assert summary["teams"][0]["purposes"] == ["Create interview", "Check student progress"]
     assert summary["teams"][0]["created_by_name"] == "Uma"
+
+
+def test_migration_backfills_team_purposes_from_description():
+    import importlib.util
+    from pathlib import Path
+
+    mig_path = (
+        Path(__file__).resolve().parents[2]
+        / "src/repository/migrations/versions/2026_12_03_1400-b8c9d0e1f2a3_team_purposes_and_created_by.py"
+    )
+    spec = importlib.util.spec_from_file_location("team_purposes_mig", mig_path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    executed = []
+
+    class FakeConn:
+        def execute(self, stmt, params=None):
+            executed.append((str(stmt), params))
+            res = MagicMock()
+            if "SELECT id, description" in str(stmt):
+                res.fetchall.return_value = [(1, "Create interview, Bulk ATS, Create interview")]
+            return res
+
+    import json
+
+    mig.backfill_team_purposes(FakeConn())
+    assert len(executed) == 2
+    assert executed[1][1]["id"] == 1
+    assert json.loads(executed[1][1]["purposes"]) == ["Create interview", "Bulk ATS"]

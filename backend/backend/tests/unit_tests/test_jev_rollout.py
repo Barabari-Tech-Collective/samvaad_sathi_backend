@@ -290,7 +290,7 @@ def test_missing_evaluation_path_or_digest_fails_closed(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_jev_failure_log_omits_exception_message(monkeypatch, caplog):
+async def test_jev_failure_log_omits_exception_message(monkeypatch):
     class FailingClient:
         def __init__(self, **kwargs):
             pass
@@ -304,20 +304,26 @@ async def test_jev_failure_log_omits_exception_message(monkeypatch, caplog):
         async def system_one(self, **kwargs):
             raise RuntimeError("sensitive-provider-request-body")
 
+    recorded_warnings: list[str] = []
     monkeypatch.setattr(jev_client, "AsyncTypeSafeClient", FailingClient)
-    provider = jev_client.JevClient("synthetic", None, "jev-latest", 1)
-    with caplog.at_level("WARNING"):
-        answers = await provider.evaluate(
-            resume_text="Synthetic",
-            parsed_resume_json={},
-            role_name="Test",
-            role_description="Test",
-            required_skills=[],
-            preferred_skills=[],
-        )
+    monkeypatch.setattr(
+        jev_client.logger,
+        "warning",
+        lambda msg, *args, **kwargs: recorded_warnings.append(msg % args if args else str(msg)),
+    )
+    provider = jev_client.JevClient("synthetic", None, "jev-1.14.0", 1)
+    answers = await provider.evaluate(
+        resume_text="Synthetic",
+        parsed_resume_json={},
+        role_name="Test",
+        role_description="Test",
+        required_skills=[],
+        preferred_skills=[],
+    )
     assert answers["needs_manual_review"].value is True
-    assert "RuntimeError" in caplog.text
-    assert "sensitive-provider-request-body" not in caplog.text
+    combined = "\n".join(recorded_warnings)
+    assert "RuntimeError" in combined
+    assert "sensitive-provider-request-body" not in combined
 
 
 @pytest.mark.asyncio

@@ -81,7 +81,20 @@ class ProjectScorer:
             re.IGNORECASE,
         )
         self._tech_keyword_re = re.compile(
-            r"\b(?:sql|python|java|react|developer|engineer|backend|frontend|sde)\b",
+            r"(?:"
+            r"\b(?:sql|python|java|javascript|typescript|node\.?js|nodejs|react|next\.?js|angular|vue|"
+            r"golang|rust|php|ruby|django|flask|fastapi|spring|express|"
+            r"devops|docker|kubernetes|k8s|aws|azure|gcp|terraform|linux|"
+            r"data\s+analyst|data\s+scien\w+|data\s+engineer|analytics|power\s*bi|tableau|pandas|numpy|spark|"
+            r"machine\s+learning|deep\s+learning|tensorflow|pytorch|scikit|nlp|llm|"
+            r"developer|software\s+engineer|backend|frontend|full\s*stack|fullstack|sde|swe|programmer|"
+            r"mobile\s+(?:developer|engineer)|ios|android)\b|"
+            r"(?:c\+\+|c#|ci/cd)(?=\W|$)"
+            r")",
+            re.IGNORECASE,
+        )
+        self._non_tech_title_re = re.compile(
+            r"\b(?:sales|presales|pre-sales|business\s+development|account)\s+engineer\b",
             re.IGNORECASE,
         )
 
@@ -98,7 +111,10 @@ class ProjectScorer:
             if any(k in domain_label for k in ("tech", "engineer", "data", "software")):
                 return True
         for kw in role_keywords or []:
-            if self._tech_keyword_re.search(str(kw)):
+            text = str(kw)
+            if self._non_tech_title_re.search(text):
+                continue
+            if self._tech_keyword_re.search(text):
                 return True
         return False
 

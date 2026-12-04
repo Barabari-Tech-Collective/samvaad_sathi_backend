@@ -403,3 +403,19 @@ async def test_github_validator_falls_back_on_403_429_and_marks_rate_limit_unver
     assert item["linkVerification"]["status"] == "LINK_UNVERIFIED"
     assert item["score"] > 21.0
 
+
+@pytest.mark.parametrize(
+    "keywords,expected",
+    [
+        (["JavaScript", "Node.js", "TypeScript"], True),
+        (["DevOps", "Docker", "Kubernetes"], True),
+        (["Data Analyst", "Power BI"], True),
+        (["Machine Learning", "TensorFlow"], True),
+        (["Sales Engineer"], False),
+        (["Data Entry", "Excel"], False),
+        (["Financial Analyst", "Accounting"], False),
+    ],
+)
+def test_is_tech_or_data_role_handles_modern_stacks_and_sales_engineer(scorer, keywords, expected):
+    assert scorer._is_tech_or_data_role(None, keywords) is expected
+

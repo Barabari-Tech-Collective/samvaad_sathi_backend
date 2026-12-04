@@ -369,7 +369,7 @@ class BackendBaseSettings(BaseSettings):
     # Leave blank for typesafe-sdk's own default (https://api.typesafe.ai) /
     # model ("jev-latest") - only set these to override.
     JEV_API_BASE_URL: str = decouple.config("JEV_API_BASE_URL", cast=str, default="")  # type: ignore
-    JEV_MODEL: str = decouple.config("JEV_MODEL", cast=str, default="jev-latest")  # type: ignore
+    JEV_MODEL: str = decouple.config("JEV_MODEL", cast=str, default="jev-1.14.0")  # type: ignore
     JEV_TIMEOUT_SECONDS: float = decouple.config("JEV_TIMEOUT_SECONDS", cast=float, default=60.0)  # type: ignore
     # A key alone does not approve processing. Pin reviewed offline evidence and
     # explicitly admit a stable batch cohort; 0 is the immediate kill switch.

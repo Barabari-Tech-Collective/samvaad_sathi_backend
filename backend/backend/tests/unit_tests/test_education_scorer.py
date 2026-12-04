@@ -111,16 +111,30 @@ def test_skill_match_does_not_inflate_from_prose():
     from src.services.ai_resume.bulk.evidence import build_category_evidence
 
     evidence = build_category_evidence(
-        resume_text="I excel in fast-paced go-to-market and bi-weekly stakeholder syncs.",
+        resume_text=(
+            "I excel in fast-paced go-to-market and bi-weekly stakeholder syncs. "
+            "Built services with SQL, AWS, Git, CSS, PHP, C++, Vue, and iOS."
+        ),
         parsed_resume_json={"skills": ["Python"]},
-        required_skills=["Go", "BI", "Excel", "Python"],
+        required_skills=["Go", "BI", "Excel", "Python", "SQL", "AWS", "Git", "CSS", "PHP", "C++", "Vue", "iOS"],
         preferred_skills=[],
         link_report={},
         jev_report={},
     )
     skills_text = " ".join(item["text"] for item in evidence["skills"])
-    assert "Matched: Python" in skills_text
+    assert "Matched: Python, SQL, AWS, Git, CSS, PHP, C++, Vue, iOS" in skills_text
     assert "Not evidenced: Go, BI, Excel" in skills_text
+
+    # Ambiguous short/prose tokens DO match when placed on an explicit Skills line
+    skills_line_evidence = build_category_evidence(
+        resume_text="Skills: Go, BI, Excel",
+        parsed_resume_json={"skills": []},
+        required_skills=["Go", "BI", "Excel"],
+        preferred_skills=[],
+        link_report={},
+        jev_report={},
+    )
+    assert "Matched: Go, BI, Excel" in " ".join(item["text"] for item in skills_line_evidence["skills"])
 
 
 def test_build_category_evidence_includes_cgpa():
